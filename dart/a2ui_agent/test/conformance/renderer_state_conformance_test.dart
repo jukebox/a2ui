@@ -60,6 +60,10 @@ const Map<String, String> _v1OnlyCases = {
   'test_renderer_state_surface_catalogs_tracks_defaultless_v1_surface':
       'v0.9 createSurface requires a catalogId, so defaultless surfaces run '
       'in v1.0 only.',
+  'test_renderer_state_format_string_template_resolves_in_the_surface_'
+          'default_catalog':
+      'v0.9 names one catalog per surface, so the case runs as written in '
+      'v1.0 only.',
 };
 
 void main() {

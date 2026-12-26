@@ -30,6 +30,7 @@ from pydantic import BaseModel
 from a2ui.core import (
     A2uiCatalogError,
     A2uiError,
+    A2uiExpressionError,
     A2uiIntegrityError,
     A2uiValidationError,
     CatalogApi,
@@ -47,6 +48,7 @@ from a2ui.core.catalog import (
     is_system_function_name,
 )
 from a2ui.core.common import is_at_least_version, to_protocol_version
+from a2ui.core.expressions import ExpressionParser
 from a2ui.core.processing import (
     InternalCallRendererFunctionOp,
     InternalCreateSurfaceOp,
@@ -339,14 +341,15 @@ class RendererState:
 
         The surface must have its root, and every reference must resolve.
         Every component added or replaced since the surface's tree was last
-        checked must be reachable from the root, within the depth limit. On a
-        v1.0 surface, no component reachable from the root without crossing a
-        list template may contain a `{"@call": "@index"}` function call (string
-        arguments evaluated at render time by catalog functions such as
-        `formatString` are not parsed). A component that an update left
-        unreachable, by rewriting its parent's children, is accepted: the
-        protocol has no message that removes one component, so replacing part
-        of a canvas always leaves such components behind. A surface with no
+        checked must be reachable from the root, within the depth limit. The
+        literal template of a `formatString` call in such a component must
+        parse, and each function it calls must be one the call's catalog
+        defines. On a v1.0 surface, no component reachable from the root
+        without crossing a list template may contain a `{"@call": "@index"}`
+        function call. A component that an update left unreachable, by
+        rewriting its parent's children, is accepted: the protocol has no
+        message that removes one component, so replacing part of a canvas
+        always leaves such components behind. A surface with no
         components yet passes, since its components may arrive later. Surfaces
         that are deleted are skipped.
 
@@ -393,6 +396,12 @@ class RendererState:
                 )
             _check_index_template_scope(
                 surface, self._protocol_version, components, root_id
+            )
+            _check_format_string_templates(
+                surface,
+                self._protocol_version,
+                components,
+                self._changed.get(surface_id, set()),
             )
         # An assumed surface was not checked, so what changed on it stays
         # recorded for the check after its v0.8 `beginRendering`.
@@ -1098,16 +1107,16 @@ def validate_payload(
     must resolve once every message in the payload is applied: a component may
     name a child that a later message adds. On a v1.0 surface that the payload
     creates, no component reachable from the root without crossing a list
-    template may contain a `{"@call": "@index"}` function call (string arguments
-    evaluated at render time by catalog functions such as `formatString` are not
-    parsed). A surface that the payload only
-    updates may already hold components, so references to components outside
-    the payload and a missing root are accepted there. Each of its components
-    is still checked against a catalog that defines all of them, and the
-    surface passes if one such catalog accepts it. A caller that knows the
-    catalog an earlier payload created the surface with passes it in
-    `surface_catalog_ids`, and the surface is then checked against that
-    catalog only.
+    template may contain a `{"@call": "@index"}` function call. The literal
+    template of a `formatString` call on a surface that the payload creates must
+    parse, and each function it calls must be one the call's catalog defines. A
+    surface that the payload only updates may already hold components, so
+    references to components outside the payload and a missing root are
+    accepted there. Each of its components is still checked against a catalog
+    that defines all of them, and the surface passes if one such catalog
+    accepts it. A caller that knows the catalog an earlier payload created the
+    surface with passes it in `surface_catalog_ids`, and the surface is then
+    checked against that catalog only.
 
     A v1.0 `callRendererFunction` is checked against the catalogs, never run:
     its catalog must be active and declare the function, the agent must be
@@ -1492,6 +1501,90 @@ def _check_index_template_scope(
                 " list template."
             )
         stack.extend(reversed(list(_iter_static_child_ids(comp))))
+
+
+FORMAT_STRING_FUNCTION_NAME = "formatString"
+
+
+def _format_string_templates(
+    value: Any, call_key: str
+) -> Iterator[tuple[Mapping[str, Any], str]]:
+    """Yields each `formatString` call under `value` whose template is a literal."""
+    if isinstance(value, list):
+        for item in value:
+            yield from _format_string_templates(item, call_key)
+    elif isinstance(value, Mapping):
+        args = value.get("args")
+        if value.get(call_key) == FORMAT_STRING_FUNCTION_NAME and isinstance(
+            args, Mapping
+        ):
+            template = args.get("value")
+            if isinstance(template, str):
+                yield value, template
+        for item in value.values():
+            yield from _format_string_templates(item, call_key)
+
+
+def _template_function_names(part: Any) -> Iterator[str]:
+    """Yields the name of each function a parsed template part calls."""
+    if isinstance(part, list):
+        for item in part:
+            yield from _template_function_names(item)
+    elif isinstance(part, Mapping):
+        name = part.get("call")
+        if isinstance(name, str):
+            yield name
+        for item in part.values():
+            yield from _template_function_names(item)
+
+
+def _check_format_string_templates(
+    surface: SurfaceModel,
+    fallback_version: ProtocolVersion,
+    components: Mapping[str, ComponentModel],
+    changed: Iterable[str],
+) -> None:
+    """Raises if a changed component holds a `formatString` template that fails.
+
+    The renderer parses the literal template of a `formatString` call when it
+    renders, and resolves each function the template calls in the call's
+    catalog. A template that does not parse, or that calls a function that
+    catalog does not define, fails there. A template bound to the data model
+    is only known at render time and is not checked.
+    """
+    at_least_v10 = is_at_least_version(
+        surface.protocol_version or fallback_version, ProtocolVersion.V1_0
+    )
+    call_key = "@call" if at_least_v10 else "call"
+    parser = ExpressionParser()
+    for comp_id in sorted(changed):
+        comp = components.get(comp_id)
+        if comp is None:
+            continue
+        for call, template in _format_string_templates(comp.properties, call_key):
+            subject = f"Component '{comp_id}' calls '{FORMAT_STRING_FUNCTION_NAME}'"
+            try:
+                parts = parser.parse(template)
+            except A2uiExpressionError as e:
+                raise A2uiValidationError(
+                    f"{subject} with a template that does not parse: {e}"
+                ) from e
+            catalog_id = call.get("catalogId")
+            try:
+                catalog = surface.resolve_catalog(
+                    catalog_id if isinstance(catalog_id, str) else None
+                )
+            except A2uiCatalogError:
+                # The call's own catalog check reports it.
+                continue
+            for name in _template_function_names(parts):
+                if is_system_function_name(name):
+                    continue
+                if catalog.functions.get(name) is None:
+                    raise A2uiValidationError(
+                        f"{subject} with a template that calls '{name}', which"
+                        f" catalog '{catalog.catalog_id}' does not define."
+                    )
 
 
 def _check_agent_may_make(catalog: CatalogApi, name: str, where: str) -> None:

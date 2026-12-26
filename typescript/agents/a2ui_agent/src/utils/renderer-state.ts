@@ -21,11 +21,13 @@
 import {
   A2uiCatalogError,
   A2uiError,
+  A2uiExpressionError,
   A2uiIntegrityError,
   A2uiValidationError,
   CatalogApi,
   ComponentApi,
   ComponentModel,
+  ExpressionParser,
   isAtLeastVersion,
   MessageProcessor,
   PayloadValidator,
@@ -409,12 +411,12 @@ export class RendererState {
    *
    * The surface must have its root, and every reference must resolve. Every component added
    * or replaced since the surface's tree was last checked must be reachable from the root,
-   * within the depth limit. On a v1.0 surface, no component reachable from the root without
-   * crossing a list template may contain a `{"@call": "@index"}` function call (string
-   * arguments evaluated at render time by catalog functions such as `formatString` are not
-   * parsed). A component that an update left unreachable, by
-   * rewriting its parent's children, is accepted: the protocol has no message that removes one
-   * component, so replacing part of a canvas always leaves such components behind. A surface
+   * within the depth limit. The literal template of a `formatString` call in such a component
+   * must parse, and each function it calls must be one the call's catalog defines. On a v1.0
+   * surface, no component reachable from the root without crossing a list template may
+   * contain a `{"@call": "@index"}` function call. A component that an update left unreachable,
+   * by rewriting its parent's children, is accepted: the protocol has no message that removes
+   * one component, so replacing part of a canvas always leaves such components behind. A surface
    * with no components yet passes, since its components may arrive later. Surfaces that are
    * deleted or assumed are skipped.
    *
@@ -443,9 +445,11 @@ export class RendererState {
           `Component '${unreachable[0]}' is not reachable from '${rootId}' (Orphaned component '${unreachable[0]}' is not reachable from root)`,
         );
       }
-      if (isAtLeastVersion(surface.protocolVersion ?? this.releaseLine, '1.0')) {
+      const atLeastV10 = isAtLeastVersion(surface.protocolVersion ?? this.releaseLine, '1.0');
+      if (atLeastV10) {
         checkIndexTemplateScope(surface, rootId);
       }
+      checkFormatStringTemplates(surface, atLeastV10, this.changed.get(surfaceId) ?? []);
     }
     // An assumed surface was not checked, so what changed on it stays recorded for the check
     // after it is created.
@@ -1727,6 +1731,85 @@ function containsIndexCall(value: unknown): boolean {
     return Object.values(value).some(containsIndexCall);
   }
   return false;
+}
+
+const FORMAT_STRING_FUNCTION_NAME = 'formatString';
+
+/** Yields each `formatString` call under `value` whose template is a literal string. */
+function* formatStringTemplates(
+  value: unknown,
+  callKey: string,
+): Generator<[Record<string, unknown>, string]> {
+  if (Array.isArray(value)) {
+    for (const item of value) yield* formatStringTemplates(item, callKey);
+    return;
+  }
+  if (!isPlainObject(value)) return;
+  const args = value.args;
+  if (value[callKey] === FORMAT_STRING_FUNCTION_NAME && isPlainObject(args)) {
+    const template = args.value;
+    if (typeof template === 'string') yield [value, template];
+  }
+  for (const item of Object.values(value)) yield* formatStringTemplates(item, callKey);
+}
+
+/** Yields the name of each function a parsed template part calls. */
+function* templateFunctionNames(part: unknown): Generator<string> {
+  if (Array.isArray(part)) {
+    for (const item of part) yield* templateFunctionNames(item);
+    return;
+  }
+  if (!isPlainObject(part)) return;
+  if (typeof part.call === 'string') yield part.call;
+  for (const item of Object.values(part)) yield* templateFunctionNames(item);
+}
+
+/**
+ * Throws if a changed component's `formatString` template is one the renderer rejects.
+ *
+ * The renderer parses the literal template of a `formatString` call when it renders, and
+ * resolves each function the template calls in the call's catalog. A template that does not
+ * parse, or that calls a function that catalog does not define, fails there. A template bound
+ * to the data model is only known at render time and is not checked.
+ */
+function checkFormatStringTemplates(
+  surface: SurfaceModel,
+  atLeastV10: boolean,
+  changed: Iterable<string>,
+): void {
+  const callKey = atLeastV10 ? '@call' : 'call';
+  const parser = new ExpressionParser();
+  for (const compId of [...changed].sort()) {
+    const comp = surface.componentsModel.get(compId);
+    if (!comp) continue;
+    for (const [call, template] of formatStringTemplates(comp.properties, callKey)) {
+      const subject = `Component '${compId}' calls '${FORMAT_STRING_FUNCTION_NAME}'`;
+      let parts: unknown;
+      try {
+        parts = parser.parse(template);
+      } catch (e) {
+        if (!(e instanceof A2uiExpressionError)) throw e;
+        throw new A2uiValidationError(
+          `${subject} with a template that does not parse: ${e.message}`,
+        );
+      }
+      const catalogId = call.catalogId;
+      const catalog =
+        typeof catalogId === 'string'
+          ? surface.availableCatalogs.get(catalogId)
+          : surface.defaultCatalog;
+      // The call's own catalog check reports a catalog the surface lacks.
+      if (!catalog) continue;
+      for (const name of templateFunctionNames(parts)) {
+        if (name.startsWith('@')) continue;
+        if (!catalog.functions.has(name)) {
+          throw new A2uiValidationError(
+            `${subject} with a template that calls '${name}', which catalog '${catalog.id}' does not define.`,
+          );
+        }
+      }
+    }
+  }
 }
 
 /** Throws if a component reachable from `rootId` without a list template calls `@index`. */
